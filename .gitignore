@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual Environment
+venv/
+env/
+ENV/
+
+# Database & local data
+*.db
+*.sqlite3
+call_firewall_data/
+.call-firewall/
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/

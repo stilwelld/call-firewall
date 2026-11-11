@@ -1,0 +1,20 @@
+[Unit]
+Description=PiCallFirewall - USB Phone Modem Spam Call Blocker
+After=network.target sound.target
+
+[Service]
+Type=simple
+User=%I
+WorkingDirectory=/home/%I/call-firewall
+ExecStart=/home/%I/call-firewall/venv/bin/python3 -m call_firewall run --port AUTO --baud 115200 --web-port 8080
+Restart=always
+RestartSec=5s
+
+# Serial port & security permissions
+SupplementaryGroups=dialout
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=call-firewall
+
+[Install]
+WantedBy=multi-user.target

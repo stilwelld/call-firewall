@@ -1,0 +1,91 @@
+import unittest
+import tempfile
+from pathlib import Path
+from call_firewall.config import AppConfig
+from call_firewall.database import Database
+from call_firewall.firewall import CallFirewall
+
+class TestFirewall(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_firewall.db"
+        self.db = Database(self.db_path)
+        self.config = AppConfig(data_dir=Path(self.temp_dir.name), db_path=self.db_path)
+        self.firewall = CallFirewall(self.db, self.config)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_default_allowed_call(self):
+        decision = self.firewall.evaluate("2125551234", "NORMAL CALLER")
+        self.assertEqual(decision.disposition, "ALLOWED")
+        self.assertFalse(decision.should_hangup)
+
+    def test_keyword_blacklist(self):
+        decision = self.firewall.evaluate("8005559999", "CAR WARRANTY SPAM")
+        self.assertEqual(decision.disposition, "BLOCKED")
+        self.assertTrue(decision.should_hangup)
+
+    def test_exact_number_blacklist(self):
+        self.db.add_rule("BLACKLIST", "EXACT", "8885551212", "Telemarketer")
+        decision = self.firewall.evaluate("8885551212", "SOME COMPANY")
+        self.assertEqual(decision.disposition, "BLOCKED")
+        self.assertTrue(decision.should_hangup)
+
+    def test_prefix_blacklist(self):
+        self.db.add_rule("BLACKLIST", "PREFIX", "800", "All 800 toll free spam")
+        decision = self.firewall.evaluate("8005553333", "UNKNOWN")
+        self.assertEqual(decision.disposition, "BLOCKED")
+        self.assertTrue(decision.should_hangup)
+
+    def test_whitelist_priority_over_blacklist(self):
+        # Even if 800 prefix is blacklisted, a whitelisted 800 number must pass
+        self.db.add_rule("BLACKLIST", "PREFIX", "800", "All 800")
+        self.db.add_rule("WHITELIST", "EXACT", "8005557777", "Work toll free line")
+
+        decision = self.firewall.evaluate("8005557777", "OFFICE DISPATCH")
+        self.assertEqual(decision.disposition, "WHITELISTED")
+        self.assertFalse(decision.should_hangup)
+
+    def test_vip_contact_bypass(self):
+        self.db.add_contact("Mom", "9175551234", "Mom's Cell")
+        decision = self.firewall.evaluate("9175551234", "WIRELESS CALLER")
+        self.assertEqual(decision.disposition, "WHITELISTED")
+        self.assertIn("Mom", decision.reason)
+        self.assertFalse(decision.should_hangup)
+
+    def test_anonymous_and_private_heuristic(self):
+        decision_p = self.firewall.evaluate("P", "PRIVATE")
+        self.assertEqual(decision_p.disposition, "BLOCKED")
+        self.assertTrue(decision_p.should_hangup)
+
+        decision_blank = self.firewall.evaluate("", "")
+        self.assertEqual(decision_blank.disposition, "BLOCKED")
+        self.assertTrue(decision_blank.should_hangup)
+
+    def test_spoofed_nanp_heuristic(self):
+        # Area code starting with 0 is impossible in NANP
+        decision_0 = self.firewall.evaluate("0125551234", "SPOOFER")
+        self.assertEqual(decision_0.disposition, "BLOCKED")
+        self.assertTrue(decision_0.should_hangup)
+
+        # Repetitive 000-000-0000
+        decision_zeros = self.firewall.evaluate("0000000000", "UNKNOWN")
+        self.assertEqual(decision_zeros.disposition, "BLOCKED")
+        self.assertTrue(decision_zeros.should_hangup)
+
+    def test_strict_whitelist_mode(self):
+        self.db.set_setting("strict_whitelist_only", "true")
+        # Regular number not in contacts or whitelist
+        decision = self.firewall.evaluate("2125559876", "STRANGER")
+        self.assertEqual(decision.disposition, "BLOCKED")
+        self.assertTrue(decision.should_hangup)
+
+        # Add to whitelist
+        self.db.add_rule("WHITELIST", "EXACT", "2125559876", "Trusted friend")
+        decision2 = self.firewall.evaluate("2125559876", "STRANGER")
+        self.assertEqual(decision2.disposition, "WHITELISTED")
+        self.assertFalse(decision2.should_hangup)
+
+if __name__ == "__main__":
+    unittest.main()
