@@ -106,7 +106,7 @@ If your USB modem has two RJ11 jacks labeled **LINE** and **PHONE**:
 Log into your Raspberry Pi terminal via SSH and run:
 
 ```bash
-git clone https://github.com/davidstilwell/call-firewall.git
+git clone https://github.com/stilwelld/call-firewall.git
 cd call-firewall
 chmod +x scripts/install.sh
 ./scripts/install.sh
