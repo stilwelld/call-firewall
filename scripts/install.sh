@@ -38,7 +38,7 @@ fi
 echo -e "\n${BLUE}[2/5] Installing system packages (python3, pip, venv)...${NC}"
 if command -v apt-get &> /dev/null; then
     sudo apt-get update -qq
-    sudo apt-get install -y -qq python3 python3-pip python3-venv libatlas-base-dev
+    sudo apt-get install -y -qq python3 python3-pip python3-venv
 else
     echo "Non-Debian system detected. Assuming Python 3 is already installed."
 fi
