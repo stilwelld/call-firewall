@@ -87,5 +87,23 @@ class TestFirewall(unittest.TestCase):
         self.assertEqual(decision2.disposition, "WHITELISTED")
         self.assertFalse(decision2.should_hangup)
 
+    def test_name_matching_whitespace_and_regex(self):
+        # NAME_CONTAINS should match even if Caller ID has extra spaces
+        decision_ws = self.firewall.evaluate("2125551234", "POTENTIAL   SPAM")
+        self.assertEqual(decision_ws.disposition, "BLOCKED")
+        self.assertTrue(decision_ws.should_hangup)
+
+        # REGEX should match Caller ID name (case-insensitive)
+        self.db.add_rule("BLACKLIST", "REGEX", r"^WARRANTY\s+DEPT", "Warranty regex")
+        decision_regex = self.firewall.evaluate("2125554321", "Warranty Dept")
+        self.assertEqual(decision_regex.disposition, "BLOCKED")
+        self.assertTrue(decision_regex.should_hangup)
+
+        # REGEX whitelist on name should allow
+        self.db.add_rule("WHITELIST", "REGEX", r"^DR\s+SMITH$", "Doctor")
+        decision_wl = self.firewall.evaluate("2125550001", "Dr Smith")
+        self.assertEqual(decision_wl.disposition, "WHITELISTED")
+        self.assertFalse(decision_wl.should_hangup)
+
 if __name__ == "__main__":
     unittest.main()

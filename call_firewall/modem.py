@@ -98,11 +98,13 @@ class RealModem(BaseModem):
     Handles auto-reconnect, Bellcore/ETSI Caller ID parsing, and line pickup/drop.
     """
 
-    def __init__(self, port: str = "AUTO", baudrate: int = 115200, cid_command: str = "AT+VCID=1"):
+    def __init__(self, port: str = "AUTO", baudrate: int = 115200, cid_command: str = "AT+VCID=1",
+                 cid_flush_timeout: float = 0.25):
         super().__init__()
         self.target_port = port
         self.baudrate = baudrate
         self.cid_command = cid_command
+        self.cid_flush_timeout = cid_flush_timeout
         self.serial_conn: Optional[serial.Serial] = None
 
         self._running = False
@@ -111,7 +113,10 @@ class RealModem(BaseModem):
         self._response_queue: queue.Queue = queue.Queue()
 
         # Caller ID aggregation state
+        self._cid_lock = threading.Lock()
         self._cid_buffer: Dict[str, str] = {}
+        self._cid_raw_lines: List[str] = []
+        self._cid_timer: Optional[threading.Timer] = None
         self._ring_count: int = 0
         self._last_ring_time: float = 0.0
 
@@ -122,6 +127,10 @@ class RealModem(BaseModem):
 
     def stop(self):
         self._running = False
+        with self._cid_lock:
+            self._cancel_cid_timer()
+            self._cid_buffer.clear()
+            self._cid_raw_lines.clear()
         self._close_serial()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
@@ -303,6 +312,7 @@ class RealModem(BaseModem):
                 # Check for ring timeout (if ringing stopped without hangup)
                 if self.active_call and (time.time() - self._last_ring_time > 8.0):
                     logger.info("Call ringing ceased (caller stopped calling or answered elsewhere)")
+                    self._dispatch_cid_buffer()
                     if self.on_call_ended:
                         try:
                             self.on_call_ended(self.active_call)
@@ -310,7 +320,10 @@ class RealModem(BaseModem):
                             logger.error(f"Error in on_call_ended: {e}")
                     self.active_call = None
                     self._ring_count = 0
-                    self._cid_buffer.clear()
+                    with self._cid_lock:
+                        self._cancel_cid_timer()
+                        self._cid_buffer.clear()
+                        self._cid_raw_lines.clear()
 
                 if self.serial_conn.in_waiting:
                     raw_line = self.serial_conn.readline().decode("latin-1", errors="ignore").strip()
@@ -329,12 +342,63 @@ class RealModem(BaseModem):
                 logger.error(f"Unexpected error in modem loop: {ex}")
                 time.sleep(1.0)
 
+    def _cancel_cid_timer(self):
+        """Cancel any pending Caller ID flush timer. Caller must hold _cid_lock."""
+        if self._cid_timer is not None:
+            self._cid_timer.cancel()
+            self._cid_timer = None
+
+    def _schedule_cid_flush(self):
+        """Schedule delayed flush so single-tag packets (e.g. NMBR without NAME) still fire. Caller must hold _cid_lock."""
+        self._cancel_cid_timer()
+        timer = threading.Timer(self.cid_flush_timeout, self._dispatch_cid_buffer)
+        timer.daemon = True
+        self._cid_timer = timer
+        timer.start()
+
+    @staticmethod
+    def _clean_cid_value(raw_val: str) -> str:
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1].strip()
+        return val
+
+    def _dispatch_cid_buffer(self):
+        """Flush buffered Caller ID fields and invoke on_caller_id outside the lock."""
+        with self._cid_lock:
+            self._cancel_cid_timer()
+            if "NMBR" not in self._cid_buffer and "NAME" not in self._cid_buffer:
+                return
+
+            number = self._cid_buffer.get("NMBR") or "UNKNOWN"
+            name = self._cid_buffer.get("NAME") or "UNKNOWN"
+
+            if self.active_call:
+                raw_str = "\n".join(self.active_call["raw"])
+                self.active_call["number"] = number
+                self.active_call["name"] = name
+            else:
+                raw_str = "\n".join(self._cid_raw_lines)
+
+            self._cid_buffer.clear()
+            self._cid_raw_lines.clear()
+
+        logger.info(f"Triggering Firewall Evaluation for: [{number}] '{name}'")
+        if self.on_caller_id:
+            try:
+                self.on_caller_id(number, name, raw_str)
+            except Exception as e:
+                logger.error(f"Error in on_caller_id callback: {e}")
+
     def _process_modem_line(self, line: str):
         """Parses individual lines from modem (RING, DATE, TIME, NMBR, NAME)."""
         upper = line.upper().strip()
 
         # 1. Ring indicator
         if upper == "RING":
+            # Flush any pending partial CID packet before advancing ring state
+            self._dispatch_cid_buffer()
+
             self._ring_count += 1
             self._last_ring_time = time.time()
             if not self.active_call:
@@ -361,45 +425,40 @@ class RealModem(BaseModem):
 
         # 2. Caller ID tags parsing
         # Standard formatted: DATE = 1003, TIME = 0930, NMBR = 8005551212, NAME = TELEMARKETER
-        m_nmbr = re.search(r'^(?:NMBR|NUMBER|CALLER\s*NUMBER)\s*[:=]\s*(.+)$', line, re.IGNORECASE)
-        m_name = re.search(r'^(?:NAME|CALLER\s*NAME)\s*[:=]\s*(.+)$', line, re.IGNORECASE)
-        m_date = re.search(r'^DATE\s*[:=]\s*(.+)$', line, re.IGNORECASE)
-        m_time = re.search(r'^TIME\s*[:=]\s*(.+)$', line, re.IGNORECASE)
+        m_nmbr = re.search(r'^(?:NMBR|NUMBER|CALLER[\s_]*NUMBER)\s*[:=]\s*(.*)$', line, re.IGNORECASE)
+        m_name = re.search(r'^(?:NAME|CALLER[\s_]*NAME)\s*[:=]\s*(.*)$', line, re.IGNORECASE)
+        m_date = re.search(r'^DATE\s*[:=]\s*(.*)$', line, re.IGNORECASE)
+        m_time = re.search(r'^TIME\s*[:=]\s*(.*)$', line, re.IGNORECASE)
 
-        if m_nmbr:
-            num_val = m_nmbr.group(1).strip()
-            self._cid_buffer["NMBR"] = num_val
-            logger.info(f"Extracted Caller ID Number: {num_val}")
+        should_dispatch_now = False
+        with self._cid_lock:
+            self._cid_raw_lines.append(line)
 
-        if m_name:
-            name_val = m_name.group(1).strip()
-            self._cid_buffer["NAME"] = name_val
-            logger.info(f"Extracted Caller ID Name: {name_val}")
+            if m_nmbr:
+                num_val = self._clean_cid_value(m_nmbr.group(1))
+                self._cid_buffer["NMBR"] = num_val
+                logger.info(f"Extracted Caller ID Number: {num_val}")
 
-        if m_date:
-            self._cid_buffer["DATE"] = m_date.group(1).strip()
-        if m_time:
-            self._cid_buffer["TIME"] = m_time.group(1).strip()
+            if m_name:
+                name_val = self._clean_cid_value(m_name.group(1))
+                self._cid_buffer["NAME"] = name_val
+                logger.info(f"Extracted Caller ID Name: {name_val}")
 
-        # When we receive NMBR, we have enough information to make an instant firewall decision!
-        if "NMBR" in self._cid_buffer:
-            number = self._cid_buffer.get("NMBR", "UNKNOWN")
-            name = self._cid_buffer.get("NAME", "UNKNOWN")
-            raw_str = "\n".join(self.active_call["raw"]) if self.active_call else line
+            if m_date:
+                self._cid_buffer["DATE"] = self._clean_cid_value(m_date.group(1))
+            if m_time:
+                self._cid_buffer["TIME"] = self._clean_cid_value(m_time.group(1))
 
-            if self.active_call:
-                self.active_call["number"] = number
-                self.active_call["name"] = name
+            # Dispatch immediately once both NMBR and NAME are present (in either order);
+            # otherwise wait briefly for the second tag in case NMBR arrived before NAME.
+            if "NMBR" in self._cid_buffer and "NAME" in self._cid_buffer:
+                self._cancel_cid_timer()
+                should_dispatch_now = True
+            elif "NMBR" in self._cid_buffer or "NAME" in self._cid_buffer:
+                self._schedule_cid_flush()
 
-            logger.info(f"Triggering Firewall Evaluation for: [{number}] '{name}'")
-            if self.on_caller_id:
-                try:
-                    self.on_caller_id(number, name, raw_str)
-                except Exception as e:
-                    logger.error(f"Error in on_caller_id callback: {e}")
-
-            # Clear buffer so we don't re-trigger multiple times for same call
-            self._cid_buffer.clear()
+        if should_dispatch_now:
+            self._dispatch_cid_buffer()
 
 
 class MockModem(BaseModem):

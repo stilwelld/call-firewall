@@ -74,7 +74,7 @@ class CallFirewall:
         # 2. Check Explicit Whitelist Rules
         whitelist_rules = self.db.get_rules(rule_type="WHITELIST", enabled_only=True)
         for rule in whitelist_rules:
-            if self._matches_rule(rule, clean_num, raw_num, upper_name):
+            if self._matches_rule(rule, clean_num, raw_num, upper_name, raw_name):
                 self.db.increment_rule_hit(rule['id'])
                 return FirewallDecision(
                     disposition="WHITELISTED",
@@ -98,7 +98,7 @@ class CallFirewall:
         # 4. Check Explicit Blacklist Rules
         blacklist_rules = self.db.get_rules(rule_type="BLACKLIST", enabled_only=True)
         for rule in blacklist_rules:
-            if self._matches_rule(rule, clean_num, raw_num, upper_name):
+            if self._matches_rule(rule, clean_num, raw_num, upper_name, raw_name):
                 self.db.increment_rule_hit(rule['id'])
                 return FirewallDecision(
                     disposition="BLOCKED",
@@ -113,7 +113,7 @@ class CallFirewall:
         is_anonymous = (
             not raw_num or
             clean_num in ("P", "PRIVATE", "RESTRICTED", "WITHHELD", "O", "OUT OF AREA", "UNAVAILABLE", "UNKNOWN") or
-            upper_name in ("PRIVATE", "RESTRICTED", "ANONYMOUS", "UNAVAILABLE")
+            upper_name in ("PRIVATE", "RESTRICTED", "ANONYMOUS", "UNAVAILABLE", "WITHHELD", "PRIVATE CALLER")
         )
         if block_anon and is_anonymous:
             return FirewallDecision(
@@ -211,7 +211,7 @@ class CallFirewall:
             spam_risk=spam_risk
         )
 
-    def _matches_rule(self, rule: Dict[str, Any], clean_num: str, raw_num: str, upper_name: str) -> bool:
+    def _matches_rule(self, rule: Dict[str, Any], clean_num: str, raw_num: str, upper_name: str, raw_name: str = "") -> bool:
         """Evaluate if a single rule matches the caller."""
         ptype = rule['pattern_type'].upper()
         pattern = rule['pattern'].strip()
@@ -225,11 +225,22 @@ class CallFirewall:
             return bool(clean_pat and clean_num.startswith(clean_pat))
 
         elif ptype == "NAME_CONTAINS":
-            return bool(pattern.upper() in upper_name)
+            if not pattern or not upper_name:
+                return False
+            collapsed_name = re.sub(r'\s+', ' ', upper_name)
+            collapsed_pattern = re.sub(r'\s+', ' ', pattern.upper())
+            return bool(pattern.upper() in upper_name or collapsed_pattern in collapsed_name)
 
         elif ptype == "REGEX":
+            if not pattern:
+                return False
             try:
-                return bool(re.search(pattern, raw_num, re.IGNORECASE) or re.search(pattern, clean_num))
+                name_target = raw_name or upper_name
+                return bool(
+                    re.search(pattern, raw_num, re.IGNORECASE)
+                    or re.search(pattern, clean_num)
+                    or (name_target and re.search(pattern, name_target, re.IGNORECASE))
+                )
             except re.error:
                 return False
 
