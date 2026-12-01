@@ -803,6 +803,9 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const res = await fetch(`/api/lookup?number=${encodeURIComponent(number)}&refresh=${forceRefresh}`);
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
 
       let circleClass = 'score-unknown';
       let tagClass = 'unknown';
