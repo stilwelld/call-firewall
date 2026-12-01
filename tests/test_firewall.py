@@ -105,5 +105,59 @@ class TestFirewall(unittest.TestCase):
         self.assertEqual(decision_wl.disposition, "WHITELISTED")
         self.assertFalse(decision_wl.should_hangup)
 
+    def test_online_reputation_block_and_unknown_handling(self):
+        from call_firewall.reputation import SpamLookupResult
+
+        class FakeRep:
+            def __init__(self, result):
+                self._result = result
+
+            def lookup(self, number, timeout=2.0):
+                return self._result
+
+        # High risk spam from online lookup should block
+        fw_spam = CallFirewall(
+            self.db,
+            self.config,
+            reputation_service=FakeRep(
+                SpamLookupResult(
+                    number="8885551212",
+                    clean_number="8885551212",
+                    score=10,
+                    risk_level="HIGH_RISK",
+                    caller_type="Telemarketer",
+                    details="Negative rating",
+                    provider="shouldianswer_open",
+                )
+            ),
+        )
+        decision_spam = fw_spam.evaluate("8885551212", "UNKNOWN")
+        self.assertEqual(decision_spam.disposition, "BLOCKED")
+        self.assertTrue(decision_spam.should_hangup)
+        self.assertEqual(decision_spam.spam_score, 10)
+        self.assertEqual(decision_spam.spam_risk, "HIGH_RISK")
+
+        # UNKNOWN lookup failure should allow without storing fake 0/10 clean score
+        fw_unknown = CallFirewall(
+            self.db,
+            self.config,
+            reputation_service=FakeRep(
+                SpamLookupResult(
+                    number="2125551234",
+                    clean_number="2125551234",
+                    score=0,
+                    risk_level="UNKNOWN",
+                    caller_type="Unknown",
+                    details="Lookup failed",
+                    provider="open_fallback",
+                )
+            ),
+        )
+        decision_unk = fw_unknown.evaluate("2125551234", "JOHN DOE")
+        self.assertEqual(decision_unk.disposition, "ALLOWED")
+        self.assertFalse(decision_unk.should_hangup)
+        self.assertIsNone(decision_unk.spam_score)
+        self.assertEqual(decision_unk.spam_risk, "UNKNOWN")
+
 if __name__ == "__main__":
     unittest.main()

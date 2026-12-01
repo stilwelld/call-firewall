@@ -182,11 +182,12 @@ class CallFirewall:
 
         if online_enabled and self.reputation_service and clean_num and len(clean_num) >= 7 and clean_num.isdigit():
             try:
-                rep = self.reputation_service.lookup(clean_num, timeout=1.8)
-                spam_score = rep.score
+                rep = self.reputation_service.lookup(clean_num, timeout=2.0)
                 spam_risk = rep.risk_level
+                if rep.risk_level != "UNKNOWN":
+                    spam_score = rep.score
 
-                if rep.score >= threshold or rep.risk_level == "HIGH_RISK":
+                if rep.risk_level != "UNKNOWN" and (rep.score >= threshold or rep.risk_level == "HIGH_RISK"):
                     return FirewallDecision(
                         disposition="BLOCKED",
                         reason=f"Online Spam Verification: {rep.risk_level} ({rep.score}/10) - {rep.caller_type}",

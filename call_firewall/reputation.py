@@ -7,6 +7,7 @@ to popular spam reporting portals (800notes, ShouldIAnswer, WhoCallsMe, Tellows,
 import re
 import json
 import logging
+import urllib.error
 import urllib.request
 import urllib.parse
 from dataclasses import dataclass, field
@@ -169,23 +170,44 @@ class SpamReputationService:
 
     def _query_open_reputation(self, clean_number: str, timeout: float = 2.0) -> SpamLookupResult:
         """
-        Queries community spam verification database.
-        Parses community score (1-9 on Tellows scale, mapped to 0-10) and comment classification.
+        Queries community spam verification database (ShouldIAnswer public lookup,
+        with Tellows open HTML fallback).
         """
-        # Format query for Tellows US or international
-        target_url = f"https://www.tellows.com/num/{clean_number}"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5"
         }
 
+        # 1. Primary open provider: ShouldIAnswer
+        shouldianswer_url = f"https://www.shouldianswer.com/phone-number/{clean_number}"
+        last_error = "Online spam verification service did not respond in time"
         try:
-            req = urllib.request.Request(target_url, headers=headers)
+            req = urllib.request.Request(shouldianswer_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
                     html_content = resp.read().decode("utf-8", errors="ignore")
-                    return self._parse_tellows_html(clean_number, html_content)
+                    parsed = self._parse_shouldianswer_html(clean_number, html_content)
+                    if parsed.risk_level != "UNKNOWN":
+                        return parsed
+                    last_error = parsed.details
+        except urllib.error.HTTPError as he:
+            last_error = f"ShouldIAnswer HTTP {he.code}"
+            logger.debug(f"HTTP error querying ShouldIAnswer for {clean_number}: {he}")
+        except Exception as e:
+            last_error = f"ShouldIAnswer lookup failed: {e}"
+            logger.debug(f"ShouldIAnswer lookup request timed out or failed: {e}")
+
+        # 2. Secondary open provider fallback: Tellows
+        tellows_url = f"https://www.tellows.com/num/{clean_number}"
+        try:
+            req = urllib.request.Request(tellows_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    html_content = resp.read().decode("utf-8", errors="ignore")
+                    parsed = self._parse_tellows_html(clean_number, html_content)
+                    if parsed.risk_level != "UNKNOWN":
+                        return parsed
         except urllib.error.HTTPError as he:
             if he.code == 404:
                 # 404 on Tellows means number has no negative reports (clean / unrated)
@@ -198,19 +220,117 @@ class SpamReputationService:
                     details="No spam complaints found on spam verification websites",
                     provider="tellows_open"
                 )
-            logger.debug(f"HTTP error querying reputation for {clean_number}: {he}")
+            logger.debug(f"HTTP error querying Tellows for {clean_number}: {he}")
         except Exception as e:
-            logger.debug(f"Reputation lookup request timed out or failed: {e}")
+            logger.debug(f"Tellows lookup request timed out or failed: {e}")
 
-        # Fallback if network unavailable or rate limited: return UNKNOWN
+        # Fallback if all open providers unavailable or rate limited: return UNKNOWN
         return SpamLookupResult(
             number=clean_number,
             clean_number=clean_number,
             score=0,
             risk_level="UNKNOWN",
             caller_type="Unknown",
-            details="Online spam verification service did not respond in time",
+            details=last_error,
             provider="open_fallback"
+        )
+
+    def _parse_shouldianswer_html(self, clean_number: str, html: str) -> SpamLookupResult:
+        """Extracts community rating (positive/neutral/negative/unknown), counts, and category from ShouldIAnswer HTML."""
+        m_score = re.search(
+            r'<div[^>]*class=["\'][^"\']*scoreContainer[^"\']*["\'][^>]*>\s*<div[^>]*class=["\'][^"\']*\bscore\s+(negative|neutral|positive|unknown)\b',
+            html,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not m_score:
+            return SpamLookupResult(
+                number=clean_number,
+                clean_number=clean_number,
+                score=0,
+                risk_level="UNKNOWN",
+                caller_type="Unknown",
+                details="Could not parse ShouldIAnswer rating page",
+                provider="shouldianswer_open",
+            )
+
+        rating_class = m_score.group(1).lower()
+
+        # Extract plain text from infox summary block
+        info_text = ""
+        m_info = re.search(r'<div[^>]*class=["\'][^"\']*infox[^"\']*["\'][^>]*>(.*?)</div>', html, re.IGNORECASE | re.DOTALL)
+        if m_info:
+            info_text = re.sub(r'<[^>]+>', ' ', m_info.group(1))
+            info_text = re.sub(r'\s+', ' ', info_text).strip()
+
+        # Extract rating counts (e.g. "39 users rated it as negative", "single user as neutral")
+        counts = {"negative": 0, "neutral": 0, "positive": 0}
+        for count_str, kind in re.findall(
+            r'(\d+|single)\s+users?\s+(?:rated\s+it\s+)?as\s+(negative|neutral|positive)',
+            info_text,
+            re.IGNORECASE,
+        ):
+            counts[kind.lower()] += 1 if count_str.lower() == "single" else int(count_str)
+
+        neg_count = counts["negative"]
+        neu_count = counts["neutral"]
+        pos_count = counts["positive"]
+
+        # Extract primary caller category
+        caller_type = "Unknown"
+        m_cat = re.search(
+            r'mostly categorized as\s+([A-Za-z0-9 /&_-]+?)(?:\s*\(\d+\s*times?\)|\.|,|$)',
+            info_text,
+            re.IGNORECASE,
+        )
+        if m_cat:
+            caller_type = m_cat.group(1).strip()
+        else:
+            m_label = re.search(r'<div[^>]*class=["\']number["\'][^>]*>.*?<span[^>]*>\s*([^<]+?)\s*</span>', html, re.IGNORECASE | re.DOTALL)
+            if m_label:
+                label_txt = re.sub(r'^(NEGATIVE|NEUTRAL|POSITIVE)\s+', '', m_label.group(1).strip(), flags=re.IGNORECASE).strip()
+                if label_txt and label_txt.lower() not in ("toll free", "landline", "mobile"):
+                    caller_type = label_txt.title()
+
+        # Map rating + report volume to 0-10 score & risk level
+        if rating_class == "negative":
+            if neg_count >= 10:
+                score = 10
+                risk = "HIGH_RISK"
+            elif neg_count >= 3:
+                score = 8
+                risk = "HIGH_RISK"
+            else:
+                score = 7
+                risk = "SUSPICIOUS"
+            if caller_type == "Unknown":
+                caller_type = "Spam / Robocall"
+            details = f"ShouldIAnswer: Negative rating ({neg_count} negative, {neu_count} neutral, {pos_count} positive reports)"
+        elif rating_class == "neutral":
+            score = 5 if neg_count > pos_count else 4
+            risk = "NEUTRAL"
+            if caller_type == "Unknown":
+                caller_type = "Neutral / Mixed"
+            details = f"ShouldIAnswer: Neutral rating ({neg_count} negative, {neu_count} neutral, {pos_count} positive reports)"
+        elif rating_class == "positive":
+            score = 1
+            risk = "CLEAN"
+            if caller_type == "Unknown":
+                caller_type = "Legitimate"
+            details = f"ShouldIAnswer: Positive rating ({pos_count} positive, {neg_count} negative reports)"
+        else:  # "unknown" (explicitly no negative reports in database)
+            score = 1
+            risk = "CLEAN"
+            caller_type = "Unreported"
+            details = "No spam complaints found on ShouldIAnswer"
+
+        return SpamLookupResult(
+            number=clean_number,
+            clean_number=clean_number,
+            score=score,
+            risk_level=risk,
+            caller_type=caller_type,
+            details=details,
+            provider="shouldianswer_open",
         )
 
     def _parse_tellows_html(self, clean_number: str, html: str) -> SpamLookupResult:

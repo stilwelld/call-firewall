@@ -295,10 +295,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Spam reputation verification badge
         let spamBadge = '';
-        if (log.spam_score !== null && log.spam_score !== undefined) {
-          if (log.spam_score >= 7) {
+        if (log.spam_score !== null && log.spam_score !== undefined && log.spam_risk !== 'UNKNOWN') {
+          if (log.spam_score >= 7 || log.spam_risk === 'HIGH_RISK') {
             spamBadge = `<span class="badge-pill score-pill-danger" onclick="window.openLookupModal('${escapeHtml(log.caller_number)}')" style="cursor:pointer;" title="Click for community comments & reports">Score: ${log.spam_score}/10 🛑</span>`;
-          } else if (log.spam_score >= 4) {
+          } else if (log.spam_score >= 4 || log.spam_risk === 'NEUTRAL' || log.spam_risk === 'SUSPICIOUS') {
             spamBadge = `<span class="badge-pill score-pill-warn" onclick="window.openLookupModal('${escapeHtml(log.caller_number)}')" style="cursor:pointer;" title="Click for reports">Score: ${log.spam_score}/10 ⚠️</span>`;
           } else {
             spamBadge = `<span class="badge-pill score-pill-clean" onclick="window.openLookupModal('${escapeHtml(log.caller_number)}')" style="cursor:pointer;" title="Click for reports">Score: ${log.spam_score}/10 ✅</span>`;
@@ -808,14 +808,18 @@ document.addEventListener('DOMContentLoaded', () => {
       let tagClass = 'unknown';
       let riskLabel = data.risk_level || 'UNKNOWN';
 
-      if (data.score >= 7 || data.risk_level === 'HIGH_RISK') {
+      if (data.risk_level === 'UNKNOWN') {
+        circleClass = 'score-unknown';
+        tagClass = 'unknown';
+        riskLabel = 'UNKNOWN';
+      } else if (data.score >= 7 || data.risk_level === 'HIGH_RISK') {
         circleClass = 'score-danger';
         tagClass = 'danger';
         riskLabel = 'HIGH RISK SPAM';
-      } else if (data.score >= 4 || data.risk_level === 'SUSPICIOUS') {
+      } else if (data.score >= 4 || data.risk_level === 'SUSPICIOUS' || data.risk_level === 'NEUTRAL') {
         circleClass = 'score-suspicious';
         tagClass = 'suspicious';
-        riskLabel = 'SUSPICIOUS';
+        riskLabel = data.risk_level === 'NEUTRAL' ? 'NEUTRAL / MIXED' : 'SUSPICIOUS';
       } else if (data.score > 0 || data.risk_level === 'CLEAN') {
         circleClass = 'score-clean';
         tagClass = 'clean';

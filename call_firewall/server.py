@@ -416,8 +416,8 @@ class FirewallRequestHandler(BaseHTTPRequestHandler):
             )
             # Update live reputation service config
             state.reputation.update_config(
-                enabled=str(body.get("enable_online_spam_lookup", "true")).lower() == "true",
-                threshold=int(body.get("spam_score_threshold", "7")) if str(body.get("spam_score_threshold", "")).isdigit() else None,
+                enabled=(str(body["enable_online_spam_lookup"]).lower() == "true") if "enable_online_spam_lookup" in body else None,
+                threshold=int(body["spam_score_threshold"]) if str(body.get("spam_score_threshold", "")).isdigit() else None,
                 provider=body.get("lookup_provider"),
                 api_key=body.get("lookup_api_key"),
                 custom_url=body.get("lookup_custom_url")
